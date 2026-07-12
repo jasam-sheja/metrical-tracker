@@ -21,12 +21,28 @@ mp_drawing = mp.solutions.drawing_utils
 mp_drawing_styles = mp.solutions.drawing_styles
 mp_face_mesh = mp.solutions.face_mesh
 
+_FACE_MESH_SINGLETONS = {}
+def _get_face_mesh_singleton(static_image_mode=False, max_num_faces=1,
+                            refine_landmarks=True,
+                            min_detection_confidence=0.5,
+                            min_tracking_confidence=0.5):
+    key = (static_image_mode, max_num_faces, refine_landmarks,
+           min_detection_confidence, min_tracking_confidence)
+    if key not in _FACE_MESH_SINGLETONS:
+        _FACE_MESH_SINGLETONS[key] = mp_face_mesh.FaceMesh(
+            static_image_mode=static_image_mode,
+            max_num_faces=max_num_faces,
+            refine_landmarks=refine_landmarks,
+            min_detection_confidence=min_detection_confidence,
+            min_tracking_confidence=min_tracking_confidence)
+    return _FACE_MESH_SINGLETONS[key]
+
 
 class FaceDetector:
     def __init__(self, type='git', device='cpu'):
         self.type = type
-        self.detector = mp_face_mesh.FaceMesh(
-            static_image_mode=False,
+        self.detector = _get_face_mesh_singleton(
+            static_image_mode=True,
             max_num_faces=1,
             refine_landmarks=True,
             min_detection_confidence=0.5,

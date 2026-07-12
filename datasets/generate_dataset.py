@@ -15,6 +15,20 @@ from face_detector import FaceDetector
 from image import crop_image_bbox, squarefiy, get_bbox
 
 
+def video_to_frames(video_path: Path, output_dir: Path):
+    """Extract frames from a video and save them as images in the output directory."""
+    output_dir.mkdir(parents=True, exist_ok=True)
+    cap = cv2.VideoCapture(str(video_path))
+    frame_idx = 0
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            break
+        frame_path = output_dir / f"{frame_idx:05d}.png"
+        cv2.imwrite(str(frame_path), frame)
+        frame_idx += 1
+    cap.release()
+
 class GeneratorDataset(Dataset, ABC):
     def __init__(self, source, config):
         self.device = 'cuda:0'
@@ -33,9 +47,10 @@ class GeneratorDataset(Dataset, ABC):
                 logger.error(f'[ImagesDataset] Neither images nor a video was provided! Execution has stopped! {self.source}')
                 exit(1)
             path.mkdir(parents=True, exist_ok=True)
-            os.system(f'ffmpeg -i {video_file} -vf fps={self.config.fps} -q:v 1 {self.source}/source/%05d.png')
+            video_to_frames(video_file, path)
+            # os.system(f'ffmpeg -i {video_file} -vf fps={self.config.fps} -q:v 1 {self.source}/source/%05d.png')
 
-        self.images = sorted(glob(f'{self.source}/source/*.jpg') + glob(f'{self.source}/source/*.png'))
+        self.images = sorted([f.as_posix() for f in path.glob('*.png') if f.is_file()])
 
     def process_face(self, image):
         lmks, scores, detected_faces = self.face_detector.get_landmarks_from_image(image, return_landmark_score=True, return_bboxes=True)
