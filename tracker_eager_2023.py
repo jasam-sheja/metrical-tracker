@@ -1,20 +1,3 @@
-# -*- coding: utf-8 -*-
-
-# Max-Planck-Gesellschaft zur Förderung der Wissenschaften e.V. (MPG) is
-# holder of all proprietary rights on this computer program.
-# You can only use this computer program if you have closed
-# a license agreement with MPG or you get the right to use
-# this computer program from someone who is authorized to grant
-# you the right to use this computer program.
-# Any use of this computer program without a valid license is
-# prohibited and liable to prosecution.
-#
-# Copyright©2023 Max-Planck-Gesellschaft zur Förderung der
-# Wissenschaften e.V. (MPG). acting on behalf of its Max Planck
-# Institute for Intelligent Systems. All rights reserved.
-#
-# Contact: mica@tue.mpg.de
-
 """Standalone PURE-EAGER Tracker — no ``tracker.py``, no ``util.py``, no config.
 
 A self-contained re-implementation of the tracker's orchestration,
@@ -39,6 +22,21 @@ Design
   counter, global step, parameters) is reset at the start of every run, the
   bundle persists, so VRAM stays flat across many videos. There is no
   module-level per-tracker state anywhere in this file.
+* The init-phase camera fit is the ``CameraOptimization`` nn.Module:
+  created once per Tracker in ``__init__`` and holding direct references
+  to the four optimized camera parameters (``t``, ``R``,
+  ``focal_length``, ``principal_point``). Those parameter objects are
+  canonical for the Tracker's life — every video only resets their values
+  in place (``reset_parameters``; ``update`` syncs in place too) — so the
+  same module instance serves every ``run``.
+* The per-frame pyramid fit is the ``FrameOptimization`` nn.Module: created
+  once per Tracker in ``__init__`` and holding direct references to the
+  eleven optimized parameters (``shape``, ``exp``, ``eyes``, ``eyelids``,
+  ``jaw``, ``tex``, ``sh``, ``t``, ``R``, ``focal_length``,
+  ``principal_point``). The same canonical-object invariant applies — every
+  video only resets their values in place — so the same module instance
+  serves every ``run``. Pyramid construction stays on the Tracker because
+  the per-level iteration counts are phase-dependent.
 * A config-free :class:`VideoDataset` is defined in this file (a verbatim
   port of ``datasets.image_dataset.VideoDataset`` with the config replaced
   by explicit variables). ``run`` takes exactly one as input; the tracker
@@ -72,7 +70,7 @@ buffers anywhere in this file.
 
 Public API
 ----------
-    from tracker_eager import Tracker, VideoDataset, seed
+    from tracker_eager_2023 import Tracker, VideoDataset, seed
 
     seed()
     tracker = Tracker()             # all kwargs optional; see below
@@ -916,6 +914,259 @@ class VideoDataset(Dataset):
         }
 
 
+class CameraOptimization(nn.Module):
+    """The init-phase camera fit, extracted from ``Tracker.optimize_camera``.
+
+    Holds DIRECT REFERENCES to the four optimized camera parameters
+    (``t``, ``R``, ``focal_length``, ``principal_point``) — canonical
+    objects for the Tracker's lifetime (created once in
+    ``Tracker.__init__``; every video only resets their VALUES in place
+    via ``Tracker.reset_parameters``) — so one instance is applicable to
+    every video the Tracker runs. Everything else it needs (the FLAME
+    model, the fixed shape/exp/eyes/jaw parameters, the image size, the
+    frame counter) is read through the Tracker reference at call time.
+
+    Do not call ``.to()`` / ``.cuda()`` on this module: the shared
+    parameters are already on the Tracker's device (assigning them to
+    this nn.Module's attributes registers them in ``_parameters``).
+    """
+
+    def __init__(self, tracker, t, R, focal_length, principal_point):
+        super().__init__()
+        self.tracker = tracker
+        # The optimized parameters (nn.Parameter refs; auto-registered by
+        # nn.Module.__setattr__ — they are exactly this module's params).
+        self.t = t
+        self.R = R
+        self.focal_length = focal_length
+        self.principal_point = principal_point
+
+    def forward(self, batch, steps=1000):
+        tkr = self.tracker
+        images, landmarks, landmarks_dense, lmk_dense_mask, lmk_mask, *_ = tkr.parse_batch(batch)
+
+        h, w = tkr.image_size
+
+        params = [{'params': [self.t, self.R, self.focal_length, self.principal_point], 'lr': 0.05}]
+
+        optimizer = torch.optim.Adam(params, fused=True)
+        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=300, gamma=0.1)
+
+        for _ in range(steps):
+            tkr.cameras = PerspectiveCameras(
+                device=tkr.device,
+                principal_point=self.principal_point,
+                focal_length=self.focal_length,
+                R=rotation_6d_to_matrix(self.R), T=self.t,
+                image_size=tkr.image_size_t
+            )
+            _, lmk68, lmkMP = tkr.flame(cameras=torch.inverse(tkr.cameras.R), shape_params=tkr.shape, expression_params=tkr.exp, eye_pose_params=tkr.eyes, jaw_pose_params=tkr.jaw)
+            points68 = tkr.cameras.transform_points_screen(lmk68)[..., :2]
+            pointsMP = tkr.cameras.transform_points_screen(lmkMP)[..., :2]
+
+            losses = {}
+            losses['pp_reg'] = torch.sum(self.principal_point ** 2)
+            losses['lmk68'] = lmk_loss(points68, landmarks[..., :2], [h, w], lmk_mask) * tkr.w_lmks
+            losses['lmkMP'] = lmk_loss(pointsMP, landmarks_dense[..., :2], [h, w], lmk_dense_mask) * tkr.w_lmks
+
+            all_loss = 0.
+            for key in losses.keys():
+                all_loss = all_loss + losses[key]
+            losses['all_loss'] = all_loss
+
+            optimizer.zero_grad()
+            all_loss.backward()
+            optimizer.step()
+            scheduler.step()
+            tkr.frame += 1
+
+        tkr.frame = 0
+
+
+class FrameOptimization(nn.Module):
+    """The per-frame pyramid fit, extracted from ``Tracker.optimize_color``.
+
+    Holds DIRECT REFERENCES to the eleven optimized parameters
+    (``shape``, ``exp``, ``eyes``, ``eyelids``, ``jaw``, ``tex``, ``sh``,
+    ``t``, ``R``, ``focal_length``, ``principal_point``) — canonical objects
+    for the Tracker's lifetime (created once in ``Tracker.__init__``; every
+    video only resets their VALUES in place via
+    ``Tracker.reset_parameters``, and ``Tracker.update`` syncs them in place
+    too) — so one instance is applicable to every video the Tracker runs.
+    Everything else it needs (the FLAME model, the diff renderer, the
+    camera, the loss weights, the ``mica_shape`` regularization anchor, the
+    ``is_initializing`` flag, the global-step counter) is read through the
+    Tracker reference at call time. Pyramid construction stays on the
+    Tracker because the per-level iteration counts are phase-dependent
+    (``steps * 2`` in the init phase, ``steps`` in the video phase).
+
+    Do not call ``.to()`` / ``.cuda()`` on this module: the shared
+    parameters are already on the Tracker's device (assigning them to
+    this nn.Module's attributes registers them in ``_parameters``).
+    """
+
+    def __init__(self, tracker, shape, exp, eyes, eyelids, jaw, tex, sh,
+                 t, R, focal_length, principal_point):
+        super().__init__()
+        self.tracker = tracker
+        # The optimized parameters (nn.Parameter refs; auto-registered by
+        # nn.Module.__setattr__ — they are exactly this module's params).
+        self.shape = shape
+        self.exp = exp
+        self.eyes = eyes
+        self.eyelids = eyelids
+        self.jaw = jaw
+        self.tex = tex
+        self.sh = sh
+        self.t = t
+        self.R = R
+        self.focal_length = focal_length
+        self.principal_point = principal_point
+
+    def _get_param(self, name, param_groups):
+        for param in param_groups:
+            if name in param['name']:
+                return param['params'][param['name'].index(name)]
+        return getattr(self, name)
+
+    def forward(self, batch, pyramid, params_func):
+        """One pyramid fit. Pure eager: a fresh fused Adam per level, fresh
+        loss instances per level per frame (the original behavior), per-iter
+        camera matrices from the ported camera_matrices, stock p3d
+        rendering for the dense term."""
+        tkr = self.tracker
+        (images, landmarks, landmarks_dense, lmk_dense_mask, lmk_mask,
+         left_iris, right_iris, mask_left_iris, mask_right_iris) = tkr.parse_batch(batch)
+
+        aspect_ratio = get_aspect_ratio(images)
+        h, w = images.shape[2:4]
+        square = h == w
+
+        for k, level in enumerate(pyramid):
+            img, iters, size, image_size = level
+
+            # Optimizer per step. fused=True: single CUDA kernel for the ~10
+            # tiny params, and it avoids the foreach path's per-step GPU->CPU
+            # syncs.
+            optimizer = torch.optim.Adam(params_func(), fused=True)
+            params = optimizer.param_groups
+
+            shape = self._get_param('shape', params)
+            exp = self._get_param('exp', params)
+            eyes = self._get_param('eyes', params)
+            eyelids = self._get_param('eyelids', params)
+            jaw = self._get_param('jaw', params)
+            tex = self._get_param('tex', params)
+            sh = self._get_param('sh', params)
+            t = self._get_param('t', params)
+            R = self._get_param('R', params)
+            fl = self._get_param('focal_length', params)
+            pp = self._get_param('principal_point', params)
+            flipped = torch.flip(img, [2, 3])
+
+            scale = image_size[0] / h
+            tkr.diff_renderer.set_size(size)
+
+            image_lmks68 = landmarks * scale
+            image_lmksMP = landmarks_dense * scale
+            left_iris = left_iris * scale
+            right_iris = right_iris * scale
+            mask_left_iris = mask_left_iris * scale
+            mask_right_iris = mask_right_iris * scale
+
+            # Fresh loss instances per level per frame (the original
+            # behavior; no compile guards to stabilize, values identical).
+            landmark_loss = LandmarksLoss(
+                image_size=image_size,
+                w_lmks_oval=tkr.w_lmks_oval,
+                w_lmks_68=tkr.w_lmks_68,
+                w_lmks=tkr.w_lmks,
+                w_lmks_mouth=tkr.w_lmks_mouth,
+                w_lmks_lid=tkr.w_lmks_lid,
+                w_lmks_iris=tkr.w_lmks_iris,
+                image_lmksMP=image_lmksMP,
+                image_lmks68=image_lmks68,
+                left_iris=left_iris,
+                right_iris=right_iris,
+                lmk_dense_mask=lmk_dense_mask,
+                lmk_mask=lmk_mask,
+                mask_left_iris=mask_left_iris,
+                mask_right_iris=mask_right_iris
+            )
+            regularization_loss = RegularizationLoss(
+                tkr.w_exp, tkr.w_jaw, tkr.w_shape, tkr.w_tex,
+                mica_shape=tkr.mica_shape)
+
+            # Build the camera once per level instead of per iter. p3d
+            # stores T / focal_length / principal_point as storage-sharing
+            # views over the tensors we pass in, so Adam's in-place steps on
+            # t/fl/pp are visible to the camera every iter without
+            # rebuilding it. R is the one tensor whose identity changes each
+            # step (rotation_6d_to_matrix allocates fresh), so only R is
+            # reassigned per iter.
+            size_list = image_size.tolist()
+            tkr.cameras = PerspectiveCameras(
+                device=tkr.device,
+                principal_point=pp,
+                focal_length=fl,
+                R=rotation_6d_to_matrix(R), T=t,
+                image_size=(size_list,)
+            )
+            image_size_t = torch.tensor(size_list, device=tkr.device)
+
+            dense = k > 0 or tkr.is_initializing
+
+            for p in range(iters):
+                # Production schedule (tracker.py, eager branch): refresh the
+                # rasterized fragments every raster_update iters; the dense
+                # term interpolates the cached (detached) fragments in
+                # between. Runs even on the non-dense level (harmless: no
+                # rasterizer call there), exactly as in production.
+                if p % tkr.raster_update == 0:
+                    tkr.diff_renderer.rasterizer.reset()
+                # Per-iter camera math as one op-for-op region. Rmat keeps
+                # the hoisted camera object current for the p3d
+                # rasterization.
+                M, E, Kp, Rmat, Rinv = tkr._camera_matrices(R, t, fl, pp, image_size_t)
+                tkr.cameras.R = Rmat
+                vertices, lmk68, lmkMP = tkr.flame(
+                    cameras=Rinv,
+                    shape_params=shape,
+                    expression_params=exp,
+                    eye_pose_params=eyes,
+                    jaw_pose_params=jaw,
+                    eyelid_params=eyelids
+                )
+                losses = {}
+                losses.update(landmark_loss(vertices, lmk68, lmkMP, tkr.cameras, M=M))
+                losses.update(regularization_loss(shape, exp, tex, eyes, jaw, eyelids, pp))
+
+                # Dense term (look at the pyr_levels kwarg)
+                if dense:
+                    albedos = tkr.flametex(tex)
+                    ops = tkr.diff_renderer(vertices, albedos, sh, tkr.cameras)
+
+                    # Photometric dense term
+                    grid = ops['position_images'].permute(0, 2, 3, 1)[:, :, :, :2]
+                    if square:
+                        sampled_image = F.grid_sample(flipped, grid, align_corners=False)
+                    else:
+                        sampled_image = F.grid_sample(flipped, grid * aspect_ratio, align_corners=False)
+
+                    losses['loss/pho'] = pixel_loss(ops['images'], sampled_image, tkr.parse_mask(ops)) * tkr.w_pho
+
+                all_loss = tkr.reduce_loss(losses)
+                optimizer.zero_grad()
+                all_loss.backward()
+                optimizer.step()
+
+                tkr.global_step += 1
+
+            # Level end: export the final iter's post-step state via the
+            # self.update at the end of every level (the original semantics).
+            tkr.update(optimizer.param_groups)
+
+
 # ---------------------------------------------------------------------------
 # Tracker
 # ---------------------------------------------------------------------------
@@ -1018,6 +1269,26 @@ class Tracker(object):
         # (no compile), the same op-for-op matrices.
         self._camera_matrices = camera_matrices
 
+        # Canonical parameter objects: created exactly ONCE here (with a
+        # placeholder identity — the per-video identity is copied in place
+        # in optimize_camera). Every run() resets their VALUES in place at
+        # video start (reset_parameters), so every video starts from
+        # exactly the same initial parameters and the objects stay stable
+        # for this Tracker's life (CameraOptimization and FrameOptimization
+        # reference them).
+        self.mica_shape = torch.zeros(1, self.num_shape_params, device=device)
+        self.create_parameters()
+        # The init-phase camera fit as a standalone module: one instance
+        # serves every run() (see the class docstring).
+        self.camera_optimization = CameraOptimization(
+            self, self.t, self.R, self.focal_length, self.principal_point)
+        # The per-frame pyramid fit as a standalone module: one instance
+        # serves every run() (see the class docstring).
+        self.frame_optimization = FrameOptimization(
+            self, self.shape, self.exp, self.eyes, self.eyelids, self.jaw,
+            self.tex, self.sh, self.t, self.R, self.focal_length,
+            self.principal_point)
+
         # Per-video state (reset at the start of every run).
         self.frame = 0
         self.global_step = 0
@@ -1034,7 +1305,7 @@ class Tracker(object):
         """
         if not isinstance(video, VideoDataset):
             raise TypeError(
-                f'run() expects a tracker_eager.VideoDataset, got {type(video).__name__}'
+                f'run() expects a tracker_eager_2023.VideoDataset, got {type(video).__name__}'
             )
         self.frame = 0
         self.global_step = 0
@@ -1049,6 +1320,12 @@ class Tracker(object):
         finally:
             video.close()
         return preds
+
+    def close(self):
+        """API-symmetric no-op. ``run`` already closed the video decoder
+        (its ``finally`` block), and the model bundle lives for the life
+        of this Tracker by design — release it with ``del tracker;
+        torch.cuda.empty_cache(); gc.collect()``."""
 
     def _record_frame(self):
         """The current frame's fit parameters as CPU float32 numpy arrays
@@ -1082,9 +1359,9 @@ class Tracker(object):
         R, T = look_at_view_transform(dist=1.0)
         self.R = nn.Parameter(matrix_to_rotation_6d(R).to(self.device))
         self.t = nn.Parameter(T.to(self.device))
-        # Note: wraps mica_shape's storage by design (original behavior):
-        # self.shape starts equal to the MICA shape and is only optimized
-        # through cloned parameters in the optimizer groups.
+        # Note: shape starts equal to mica_shape; reset_parameters()
+        # re-clones it in place per video (same object). It is only
+        # optimized through cloned parameters in the optimizer groups.
         self.shape = nn.Parameter(self.mica_shape)
         self.mica_shape = nn.Parameter(self.mica_shape)
         self.tex = nn.Parameter(torch.zeros(bz, self.tex_params).float().to(self.device))
@@ -1096,19 +1373,33 @@ class Tracker(object):
         self.jaw = nn.Parameter(matrix_to_rotation_6d(I))
         self.eyelids = nn.Parameter(torch.zeros(bz, 2).float().to(self.device))
 
+    def reset_parameters(self):
+        R, T = look_at_view_transform(dist=1.0, device=self.device)
+        self.R.data = matrix_to_rotation_6d(R)
+        self.t.data = T
+        self.shape.data = self.mica_shape.clone()
+        self.tex.data.zero_()
+        self.exp.data.zero_()
+        self.sh.data.zero_()
+        self.focal_length.data = torch.tensor([[5000 / self.image_size[0]]]).to(self.device)
+        self.principal_point.data.zero_()
+        self.eyes.data = torch.cat([matrix_to_rotation_6d(I), matrix_to_rotation_6d(I)], dim=1)
+        self.jaw.data = matrix_to_rotation_6d(I)
+        self.eyelids.data.zero_()
+
     def parse_mask(self, ops):
         return ops['mask_images_rendering'].detach()
 
     def update(self, param_groups):
-        for param in param_groups:
-            for i, name in enumerate(param['name']):
-                setattr(self, name, nn.Parameter(param['params'][i].clone().detach()))
-
-    def get_param(self, name, param_groups):
-        for param in param_groups:
-            if name in param['name']:
-                return param['params'][param['name'].index(name)]
-        return getattr(self, name)
+        # In-place sync: same values as the old per-level re-assignment, but
+        # the canonical parameter objects stay stable for the Tracker's
+        # lifetime — that is what lets CameraOptimization and
+        # FrameOptimization keep their __init__ references valid across
+        # videos.
+        with torch.no_grad():
+            for param in param_groups:
+                for i, name in enumerate(param['name']):
+                    getattr(self, name).data.copy_(param['params'][i].detach())
 
     def clone_params_tracking(self):
         params = [
@@ -1162,185 +1453,17 @@ class Tracker(object):
         return all_loss
 
     def optimize_camera(self, batch, steps=1000):
-        images, landmarks, landmarks_dense, lmk_dense_mask, lmk_mask, *_ = self.parse_batch(batch)
-
-        h, w = self.image_size
-        self.shape = batch['shape']
-        self.mica_shape = batch['shape'].clone().detach()  # Save it for regularization
-
-        # Important to initialize
-        self.create_parameters()
-
-        params = [{'params': [self.t, self.R, self.focal_length, self.principal_point], 'lr': 0.05}]
-
-        optimizer = torch.optim.Adam(params, fused=True)
-        scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=300, gamma=0.1)
-
-        for _ in range(steps):
-            self.cameras = PerspectiveCameras(
-                device=self.device,
-                principal_point=self.principal_point,
-                focal_length=self.focal_length,
-                R=rotation_6d_to_matrix(self.R), T=self.t,
-                image_size=self.image_size_t
-            )
-            _, lmk68, lmkMP = self.flame(cameras=torch.inverse(self.cameras.R), shape_params=self.shape, expression_params=self.exp, eye_pose_params=self.eyes, jaw_pose_params=self.jaw)
-            points68 = self.cameras.transform_points_screen(lmk68)[..., :2]
-            pointsMP = self.cameras.transform_points_screen(lmkMP)[..., :2]
-
-            losses = {}
-            losses['pp_reg'] = torch.sum(self.principal_point ** 2)
-            losses['lmk68'] = lmk_loss(points68, landmarks[..., :2], [h, w], lmk_mask) * self.w_lmks
-            losses['lmkMP'] = lmk_loss(pointsMP, landmarks_dense[..., :2], [h, w], lmk_dense_mask) * self.w_lmks
-
-            all_loss = 0.
-            for key in losses.keys():
-                all_loss = all_loss + losses[key]
-            losses['all_loss'] = all_loss
-
-            optimizer.zero_grad()
-            all_loss.backward()
-            optimizer.step()
-            scheduler.step()
-            self.frame += 1
-
-        self.frame = 0
+        """Per-video camera init: set this video's identity, reset the
+        canonical parameters in place, run the once-created
+        ``CameraOptimization`` on this batch."""
+        self.mica_shape.data.copy_(batch['shape'])  # Save it for regularization
+        self.reset_parameters()  # Reset the parameters to their initial state for this video
+        self.camera_optimization(batch, steps)
 
     def optimize_color(self, batch, pyramid, params_func):
-        """One pyramid fit. Pure eager: a fresh fused Adam per level, fresh
-        loss instances per level per frame (the original behavior), per-iter
-        camera matrices from the ported camera_matrices, stock p3d
-        rendering for the dense term."""
-        (images, landmarks, landmarks_dense, lmk_dense_mask, lmk_mask,
-         left_iris, right_iris, mask_left_iris, mask_right_iris) = self.parse_batch(batch)
-
-        aspect_ratio = get_aspect_ratio(images)
-        h, w = images.shape[2:4]
-        square = h == w
-
-        for k, level in enumerate(pyramid):
-            img, iters, size, image_size = level
-
-            # Optimizer per step. fused=True: single CUDA kernel for the ~10
-            # tiny params, and it avoids the foreach path's per-step GPU->CPU
-            # syncs.
-            optimizer = torch.optim.Adam(params_func(), fused=True)
-            params = optimizer.param_groups
-
-            shape = self.get_param('shape', params)
-            exp = self.get_param('exp', params)
-            eyes = self.get_param('eyes', params)
-            eyelids = self.get_param('eyelids', params)
-            jaw = self.get_param('jaw', params)
-            tex = self.get_param('tex', params)
-            sh = self.get_param('sh', params)
-            t = self.get_param('t', params)
-            R = self.get_param('R', params)
-            fl = self.get_param('focal_length', params)
-            pp = self.get_param('principal_point', params)
-            flipped = torch.flip(img, [2, 3])
-
-            scale = image_size[0] / h
-            self.diff_renderer.set_size(size)
-
-            image_lmks68 = landmarks * scale
-            image_lmksMP = landmarks_dense * scale
-            left_iris = left_iris * scale
-            right_iris = right_iris * scale
-            mask_left_iris = mask_left_iris * scale
-            mask_right_iris = mask_right_iris * scale
-
-            # Fresh loss instances per level per frame (the original
-            # behavior; no compile guards to stabilize, values identical).
-            landmark_loss = LandmarksLoss(
-                image_size=image_size,
-                w_lmks_oval=self.w_lmks_oval,
-                w_lmks_68=self.w_lmks_68,
-                w_lmks=self.w_lmks,
-                w_lmks_mouth=self.w_lmks_mouth,
-                w_lmks_lid=self.w_lmks_lid,
-                w_lmks_iris=self.w_lmks_iris,
-                image_lmksMP=image_lmksMP,
-                image_lmks68=image_lmks68,
-                left_iris=left_iris,
-                right_iris=right_iris,
-                lmk_dense_mask=lmk_dense_mask,
-                lmk_mask=lmk_mask,
-                mask_left_iris=mask_left_iris,
-                mask_right_iris=mask_right_iris
-            )
-            regularization_loss = RegularizationLoss(
-                self.w_exp, self.w_jaw, self.w_shape, self.w_tex,
-                mica_shape=self.mica_shape)
-
-            # Build the camera once per level instead of per iter. p3d
-            # stores T / focal_length / principal_point as storage-sharing
-            # views over the tensors we pass in, so Adam's in-place steps on
-            # t/fl/pp are visible to the camera every iter without
-            # rebuilding it. R is the one tensor whose identity changes each
-            # step (rotation_6d_to_matrix allocates fresh), so only R is
-            # reassigned per iter.
-            size_list = image_size.tolist()
-            self.cameras = PerspectiveCameras(
-                device=self.device,
-                principal_point=pp,
-                focal_length=fl,
-                R=rotation_6d_to_matrix(R), T=t,
-                image_size=(size_list,)
-            )
-            image_size_t = torch.tensor(size_list, device=self.device)
-
-            dense = k > 0 or self.is_initializing
-
-            for p in range(iters):
-                # Production schedule (tracker.py, eager branch): refresh the
-                # rasterized fragments every raster_update iters; the dense
-                # term interpolates the cached (detached) fragments in
-                # between. Runs even on the non-dense level (harmless: no
-                # rasterizer call there), exactly as in production.
-                if p % self.raster_update == 0:
-                    self.diff_renderer.rasterizer.reset()
-                # Per-iter camera math as one op-for-op region. Rmat keeps
-                # the hoisted camera object current for the p3d
-                # rasterization.
-                M, E, Kp, Rmat, Rinv = self._camera_matrices(R, t, fl, pp, image_size_t)
-                self.cameras.R = Rmat
-                vertices, lmk68, lmkMP = self.flame(
-                    cameras=Rinv,
-                    shape_params=shape,
-                    expression_params=exp,
-                    eye_pose_params=eyes,
-                    jaw_pose_params=jaw,
-                    eyelid_params=eyelids
-                )
-                losses = {}
-                losses.update(landmark_loss(vertices, lmk68, lmkMP, self.cameras, M=M))
-                losses.update(regularization_loss(shape, exp, tex, eyes, jaw, eyelids, pp))
-
-                # Dense term (look at the pyr_levels kwarg)
-                if dense:
-                    albedos = self.flametex(tex)
-                    ops = self.diff_renderer(vertices, albedos, sh, self.cameras)
-
-                    # Photometric dense term
-                    grid = ops['position_images'].permute(0, 2, 3, 1)[:, :, :, :2]
-                    if square:
-                        sampled_image = F.grid_sample(flipped, grid, align_corners=False)
-                    else:
-                        sampled_image = F.grid_sample(flipped, grid * aspect_ratio, align_corners=False)
-
-                    losses['loss/pho'] = pixel_loss(ops['images'], sampled_image, self.parse_mask(ops)) * self.w_pho
-
-                all_loss = self.reduce_loss(losses)
-                optimizer.zero_grad()
-                all_loss.backward()
-                optimizer.step()
-
-                self.global_step += 1
-
-            # Level end: export the final iter's post-step state via the
-            # self.update at the end of every level (the original semantics).
-            self.update(optimizer.param_groups)
+        """One pyramid fit — delegates to the ``FrameOptimization`` module
+        (created once in ``__init__``; see its docstring)."""
+        self.frame_optimization(batch, pyramid, params_func)
 
     def optimize_frame(self, batch, preds):
         batch = self.to_cuda(batch)
