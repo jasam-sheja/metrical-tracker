@@ -1,0 +1,15 @@
+# Tracker config (fast variant of vfhq.yml: fewer optimizer iterations per pyramid level)
+optimize_shape: true
+optimize_jaw: true
+begin_frames: 0
+keyframes: [ 0, 1 ]
+crop_image: false
+image_size: [ 512, 512 ] # height, width
+uv_mask_size: 512
+pyr_levels: [ [ 1.0, 32 ], [ 0.25, 12 ], [ 0.5, 24 ], [ 1.0, 32 ] ]
+
+# Iteration budget: 148 -> 104 per video fit (-29.7%), init fits 292 -> 204 (-30%).
+# L0 (64->32) and L1 (24->12) cuts are free: L3 (export) best all_loss -0.05%,
+# mean ph +0.06%, worst frame +1.53%, init exports within +0.13% vs vfhq.yml.
+# L2=24 and L3=32 kept: halving L3 costs +1.8..2.2% mean ph, L3=28 costs +2.2% worst frame.
+# Evidence: .bench/HP_ITER_TUNE.md (A/B on video-0F1owya2oo_scene20, deterministic).

@@ -88,10 +88,18 @@ class FLAME(nn.Module):
         parents = to_tensor(to_np(flame_model.kintree_table[0])).long();
         parents[0] = -1
         self.register_buffer('parents', parents)
+        # Static kinematic tree as Python ints: batch_rigid_transform indexes
+        # its transform_chain list with these; a tensor index would force a
+        # .item() graph break per iteration under torch.compile (the tree is
+        # constant, so the int copy is exact).
+        self.parents_list = [int(p) for p in parents.tolist()]
         self.register_buffer('lbs_weights', to_tensor(to_np(flame_model.weights), dtype=self.dtype))
 
         self.register_buffer('l_eyelid', torch.from_numpy(np.load(f'{os.path.abspath(os.path.dirname(__file__))}/blendshapes/l_eyelid.npy')).to(self.dtype)[None])
         self.register_buffer('r_eyelid', torch.from_numpy(np.load(f'{os.path.abspath(os.path.dirname(__file__))}/blendshapes/r_eyelid.npy')).to(self.dtype)[None])
+
+        # Identity rotation in 6D representation (precomputed once; was rebuilt on every forward)
+        self.register_buffer('I6D', matrix_to_rotation_6d(torch.eye(3)[None]))
 
         # Register default parameters
         self._register_default_params('neck_pose_params', 6)
@@ -209,7 +217,7 @@ class FLAME(nn.Module):
         """
         batch_size = shape_params.shape[0]
 
-        I = matrix_to_rotation_6d(torch.cat([torch.eye(3)[None]] * batch_size, dim=0).cuda())
+        I = self.I6D.expand(batch_size, -1)
 
         if trans_params is None:
             trans_params = torch.zeros(batch_size, 3).cuda()
@@ -238,7 +246,7 @@ class FLAME(nn.Module):
         # Use linear blendskinning to model pose roations
         vertices, _ = lbs(betas, full_pose, template_vertices,
                           self.shapedirs, self.posedirs,
-                          self.J_regressor, self.parents,
+                          self.J_regressor, self.parents_list,
                           self.lbs_weights, dtype=self.dtype)
 
         if eyelid_params is not None:
@@ -299,12 +307,14 @@ class FLAMETex(nn.Module):
         self.register_buffer('texture_mean', texture_mean)
         self.register_buffer('texture_basis', texture_basis)
         self.image_size = config.image_size
-        self.check_texture(config)
 
-    def check_texture(self, config):
-        path = os.path.join(config.actor, 'texture.png')
+    def set_actor(self, actor_path):
+        """(Re)load an optional per-actor texture.png. Safe to call on a shared instance per actor."""
+        self.texture = None
+        path = os.path.join(actor_path, 'texture.png')
         if os.path.exists(path):
-            self.texture = torch.from_numpy(imread(path)).permute(2, 0, 1).cuda()[None, 0:3, :, :] / 255.0
+            device = self.texture_mean.device
+            self.texture = torch.from_numpy(imread(path)).permute(2, 0, 1).to(device)[None, 0:3, :, :] / 255.0
 
     def forward(self, texcode):
         if self.texture is not None:

@@ -59,7 +59,7 @@ class FaceDetector:
             return None
 
         lmks = results.multi_face_landmarks[0].landmark
-        lmks = np.array(list(map(lambda l: np.array([l.x, l.y]), lmks)))
+        lmks = np.array([(l.x, l.y) for l in lmks], dtype=np.float32)
         lmks[:, 0] = lmks[:, 0] * image.shape[1]
         lmks[:, 1] = lmks[:, 1] * image.shape[0]
 

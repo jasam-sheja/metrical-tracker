@@ -1,108 +1,101 @@
-import os
-from abc import ABC
-from glob import glob
 from pathlib import Path
 
-import cv2
-import face_alignment
 import numpy as np
 import torch
 from loguru import logger
-from torch.utils.data import Dataset
-from tqdm import tqdm
 
-from face_detector import FaceDetector
-from image import crop_image_bbox, squarefiy, get_bbox
+from datasets import landmarks_io
+from datasets.image_dataset import VideoDataset
 
 
-def video_to_frames(video_path: Path, output_dir: Path):
-    """Extract frames from a video and save them as images in the output directory."""
-    output_dir.mkdir(parents=True, exist_ok=True)
-    cap = cv2.VideoCapture(str(video_path))
-    frame_idx = 0
-    while True:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        frame_path = output_dir / f"{frame_idx:05d}.png"
-        cv2.imwrite(str(frame_path), frame)
-        frame_idx += 1
-    cap.release()
+class GeneratorDataset:
+    """Per-frame landmark inputs loaded from precomputed .bl2 files.
 
-class GeneratorDataset(Dataset, ABC):
-    def __init__(self, source, config):
-        self.device = 'cuda:0'
+    Video frames are decoded on the fly and discarded. Both landmark sets
+    are required precomputed dependencies, handed back as tensors for the
+    in-memory :class:`VideoDataset`:
+
+    * MediaPipe-478 dense landmarks — ``config.lmk_mp_bl2``, a .bl2 of
+      shape (T, B, 478, 3) with coordinates normalized to the frame of the
+      video it was computed on (TalkVid/scripts/mediapipe-facelandmarks.py).
+      The tracker never runs MediaPipe, so consuming the file is a plain
+      scale to the video's pixels.
+    * 68-pt face landmarks — ``config.lmk68_bl2``, the ``landmark_3d_68``
+      .bl2 of shape (T, B, 68, 3) with x, y in image pixel coordinates
+      (TalkVid/scripts/insightface-numpy-facelandmarks.py). Only the x, y
+      are consumed (the same cast as the MediaPipe 3D landmarks). The
+      tracker never runs a face detector, so the camera-fit landmark
+      target is stable across processes and runs.
+
+    The video must already be cropped and resized to ``config.image_size``
+    — the tracker applies no crop/resize (``crop_image: true`` in the config
+    is rejected with ``exit(1)``).
+    """
+
+    def __init__(self, video_path, identity, config):
         self.config = config
-        self.source = Path(source)
-
-        self.initialize()
-        self.face_detector_mediapipe = FaceDetector('google')
-        self.face_detector = face_alignment.FaceAlignment(face_alignment.LandmarksType.TWO_D, device=self.device)
-
-    def initialize(self):
-        path = Path(self.source, 'source')
-        if not path.exists() or len(os.listdir(str(path))) == 0:
-            video_file = self.source / 'video.mp4'
-            if not os.path.exists(video_file):
-                logger.error(f'[ImagesDataset] Neither images nor a video was provided! Execution has stopped! {self.source}')
-                exit(1)
-            path.mkdir(parents=True, exist_ok=True)
-            video_to_frames(video_file, path)
-            # os.system(f'ffmpeg -i {video_file} -vf fps={self.config.fps} -q:v 1 {self.source}/source/%05d.png')
-
-        self.images = sorted([f.as_posix() for f in path.glob('*.png') if f.is_file()])
-
-    def process_face(self, image):
-        lmks, scores, detected_faces = self.face_detector.get_landmarks_from_image(image, return_landmark_score=True, return_bboxes=True)
-        if detected_faces is None:
-            lmks = None
-        else:
-            lmks = lmks[0]
-        dense_lmks = self.face_detector_mediapipe.dense(image)
-        return lmks, dense_lmks
+        self.video_path = Path(video_path)
+        self.identity = identity  # (300,) numpy array or tensor
 
     def run(self):
         logger.info('Generating dataset...')
-        bbox = None
-        bbox_path = self.config.actor + "/bbox.pt"
+        if getattr(self.config, 'crop_image', False):
+            logger.error('[GeneratorDataset] crop_image is no longer supported: the input '
+                         'video must already be cropped and resized to config.image_size '
+                         '(the tracker applies no crop/resize). Remove crop_image: true '
+                         'from the config and provide a pre-processed video.')
+            exit(1)
+        if not self.video_path.exists():
+            logger.error(f'[GeneratorDataset] Video not found! {self.video_path}')
+            exit(1)
 
-        if os.path.exists(bbox_path):
-            bbox = torch.load(bbox_path)
+        w, h, n = landmarks_io.video_hw(str(self.video_path))
+        ih, iw = self.config.image_size
+        if (w, h) != (iw, ih):
+            logger.error(f'[GeneratorDataset] Video is {w}x{h} but config.image_size is '
+                         f'[{ih}, {iw}]; the tracker no longer crops/resizes — '
+                         'provide a pre-cropped/pre-resized video.')
+            exit(1)
 
-        for imagepath in tqdm(self.images):
-            lmk_path = imagepath.replace('source', 'kpt').replace('png', 'npy').replace('jpg', 'npy')
-            lmk_path_dense = imagepath.replace('source', 'kpt_dense').replace('png', 'npy').replace('jpg', 'npy')
+        bl2_path = getattr(self.config, 'lmk_mp_bl2', '') or ''
+        if not bl2_path:
+            logger.error('[GeneratorDataset] Precomputed MediaPipe landmarks are required: '
+                         'set config.lmk_mp_bl2 to a .bl2 of shape (T, 1, 478, 3) normalized '
+                         'to the video frame (generated by TalkVid/scripts/mediapipe-facelandmarks.py). '
+                         'The tracker no longer runs MediaPipe per frame.')
+            exit(1)
+        precomputed = landmarks_io.load_precomputed_landmarks(bl2_path)
+        if precomputed.shape[0] != n:
+            raise ValueError(
+                f'Precomputed landmarks {bl2_path} have {precomputed.shape[0]} frames '
+                f'but {self.video_path} has {n} frames')
+        logger.info(f'Using precomputed landmarks {bl2_path} {tuple(precomputed.shape)}')
 
-            if not os.path.exists(lmk_path) or not os.path.exists(lmk_path_dense):
-                image = cv2.imread(imagepath)
-                h, w, c = image.shape
+        bl2_68_path = getattr(self.config, 'lmk68_bl2', '') or ''
+        if not bl2_68_path:
+            logger.error('[GeneratorDataset] Precomputed 68-pt landmarks are required: '
+                         'set config.lmk68_bl2 to a .bl2 of shape (T, 1, 68, 3) with x, y '
+                         'in image pixel coordinates (generated by TalkVid/scripts/'
+                         'insightface-numpy-facelandmarks.py, the landmark_3d_68 output). '
+                         'The tracker no longer runs a face detector per frame.')
+            exit(1)
+        lmks68 = landmarks_io.load_68pt_landmarks(bl2_68_path)
+        if lmks68.shape[0] != n:
+            raise ValueError(
+                f'68-pt landmarks {bl2_68_path} have {lmks68.shape[0]} frames '
+                f'but {self.video_path} has {n} frames')
+        logger.info(f'Using precomputed 68-pt landmarks {bl2_68_path} {tuple(lmks68.shape)}')
 
-                if bbox is None and self.config.crop_image:
-                    lmk, _ = self.process_face(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))  # estimate initial bbox
-                    bbox = get_bbox(image, lmk, bb_scale=self.config.bbox_scale)
-                    torch.save(bbox, bbox_path)
+        # Elementwise f32 scale of the normalized (x, y) to the video's
+        # pixels — bit-identical to the former per-frame loop. All-zero
+        # (no-face) rows stay exactly zero, which the downstream
+        # all-zero == invisible mask relies on.
+        lmks_dense = (precomputed[:, :, :2] * np.array([w, h], dtype=np.float32)).astype(np.float32)
 
-                if self.config.crop_image:
-                    image = crop_image_bbox(image, bbox)
-                    if self.config.image_size[0] == self.config.image_size[1]:
-                        image = squarefiy(image, size=self.config.image_size[0])
-                else:
-                    image = cv2.resize(image, (self.config.image_size[1], self.config.image_size[0]), interpolation=cv2.INTER_CUBIC)
-
-                lmk, dense_lmk = self.process_face(cv2.cvtColor(image, cv2.COLOR_BGR2RGB))
-
-                if lmk is None:
-                    logger.info(f'Empty face_alignment lmks for path: ' + imagepath)
-                    lmk = np.zeros([68, 2])
-
-                if dense_lmk is None:
-                    logger.info(f'Empty mediapipe lmks for path: ' + imagepath)
-                    dense_lmk = np.zeros([478, 2])
-
-                Path(lmk_path).parent.mkdir(parents=True, exist_ok=True)
-                Path(lmk_path_dense).parent.mkdir(parents=True, exist_ok=True)
-                Path(imagepath.replace('source', 'images')).parent.mkdir(parents=True, exist_ok=True)
-
-                cv2.imwrite(imagepath.replace('source', 'images'), image)
-                np.save(lmk_path_dense, dense_lmk)
-                np.save(lmk_path, lmk)
+        return VideoDataset(
+            self.video_path,
+            torch.from_numpy(np.asarray(self.identity)).float(),
+            torch.from_numpy(lmks68).float(),
+            torch.from_numpy(lmks_dense).float(),
+            self.config,
+        )

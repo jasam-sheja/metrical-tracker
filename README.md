@@ -58,6 +58,49 @@ you can specify the input and output folders.
 python tracker.py --cfg ./configs/actors/duda.yml
 ```
 
+#### Optimized driver (`tracker-gen-dataset.py`)
+
+This tree contains an optimized reimplementation of the tracker (same module set, same
+algorithm). The entry point processes a video + MICA directory and writes `*.frame`
+checkpoints (plus `mesh/*.ply`):
+
+```shell
+python tracker-gen-dataset.py --video-dir <videos> --mica-dir <mica> --output-dir <out> --cfg <config.yml> \
+    --lmk-mp <file.bl2 | dir> --lmk-68 <file.bl2 | dir>
+```
+
+- `--compile-mode fast` (default): `torch.compile` on the hot path with stable tensor-only
+  graphs. The original code compiled the same modules but recompiled the `LandmarksLoss`
+  graph on essentially every optimizer step (a fresh `PerspectiveCameras` object per
+  iteration); the M-matrix projection in `util.LandmarksLoss.forward` removes that, giving
+  ~50x wall-clock speedup (10.1 vs 517 s/frame on the 10-frame wojtek slice).
+- `--compile-mode eager`: diagnostic mode without the hot-path compilation (only `pixel_loss`
+  stays compiled, as in the original).
+- Landmark supervision is the MediaPipe set (478-pt dense; the color pass uses the
+  105-pt subset, `lmk_MP`/`lmk_mouth`/`lmk_eye`, plus the iris terms) plus the 68-pt
+  (insightface) terms (`lmk_68`/`lmk_oval`). The tracker never runs MediaPipe or a face
+  detector itself — both landmark sets are required precomputed `.bl2` inputs.
+- `--lmk-mp` (required): precomputed dense MediaPipe landmarks. A blosc2 `.bl2` file —
+  the output of `TalkVid/scripts/mediapipe-facelandmarks.py` (`(T, B, 478, 3)` normalized
+  coordinates, absent frames zero-filled) — or a directory containing
+  `<video_stem>.bl2` (the `landmarks_xyz-tensor` layout). A file applies to every video
+  of the run. **The coordinates are normalized to the frame of the video the `.bl2` was
+  computed on, so each input video must be that same video** — for TalkVid that is the
+  `crop-v3` video with the matching `crop-v3-mediapipe/landmarks_xyz-tensor/<actor>/<scene>.bl2`
+  (the videos are already 512×512 face crops, so set `crop_image: false` in the config).
+- `--lmk-68` (required): precomputed 68-pt face landmarks. A blosc2 `.bl2` file — the
+  `landmark_3d_68` output of `TalkVid/scripts/insightface-numpy-facelandmarks.py`
+  (`(T, B, 68, 3)`, x, y in image pixel coordinates, z a relative depth that is ignored;
+  only the x, y are used, the same cast as the MediaPipe 3D landmarks; absent frames
+  zero-filled) — or a directory containing `<video_stem>.bl2` (the `landmark_3d_68`
+  layout). Same file/directory resolution as `--lmk-mp`.
+- Requires `blosc2` (installed in `.env`).
+- Tracking dynamics are chaotic (~5000 Adam steps): parameter values are not reproducible to
+  tight tolerance across *any* reimplementation — the original code itself diverges to
+  O(0.1-1.6) relative between two of its own runs. Output fidelity is at the loss level
+  (final `all_loss` within ~0.5%, identical `global_step`). See `.bench/ANALYSIS.md` for the
+  full evidence.
+
 #### Tips
 
 - in the case of fast-changing sequences you might adjust the learning rate for **R** and **T** in the config.

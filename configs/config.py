@@ -34,7 +34,6 @@ cfg.config_name = ''
 cfg.kernel_size = 7
 cfg.sigma = 9.0
 cfg.keyframes = [0]
-cfg.bbox_scale = 2.5
 cfg.fps = 25
 cfg.begin_frames = 0
 cfg.end_frames = 0
@@ -45,10 +44,38 @@ cfg.raster_update = 8
 cfg.pyr_levels = [[1.0, 160], [0.25, 40], [0.5, 40], [1.0, 70]]  # Gaussian pyramid levels (scaling, iters per level) first level is only the sparse term!
 cfg.optimize_shape = False
 cfg.optimize_jaw = False
-cfg.crop_image = True
+# Deprecated: the tracker no longer crops or resizes — the input video must
+# already be cropped and resized to image_size. If this is True the run
+# aborts with an explanatory error.
+cfg.crop_image = False
 cfg.save_folder = './output/'
 
-# Weights
+# Performance / output options (defaults preserve the original behavior)
+cfg.uv_mask_size = 2048  # resolution of the UV eye mask (2048 = original numerics, 512 = faster)
+cfg.camera_viz = True  # save per-100-step visualizations during camera optimization
+cfg.tb_log = False  # log per-frame losses to tensorboard
+cfg.save_canonical = False  # export canonical.obj during initialization
+# Where intermediate artifacts (input PNGs, camera/initialization viz JPGs,
+# pyramid PNGs, depth PNGs, mesh PLYs, canonical.obj) are written. Empty =
+# none are written; the output dir then holds only the per-video .tar
+# predictions and the train log.
+cfg.intermediates_root = ''
+
+# REQUIRED. Precomputed MediaPipe dense landmarks (blosc2 .bl2 from
+# TalkVid/scripts/mediapipe-facelandmarks.py: (T, B, 478, 3) normalized to
+# the video frame). The tracker no longer runs MediaPipe: an empty path
+# aborts dataset generation with exit(1).
+cfg.lmk_mp_bl2 = ''
+
+# REQUIRED. Precomputed 68-pt face landmarks (blosc2 .bl2, the landmark_3d_68
+# output of TalkVid/scripts/insightface-numpy-facelandmarks.py: (T, B, 68, 3),
+# x, y in image pixel coordinates, z a relative depth — only x, y are used).
+# The tracker no longer runs a face detector: an empty path aborts dataset
+# generation with exit(1).
+cfg.lmk68_bl2 = ''
+
+# Weights (landmark supervision: MediaPipe 105-pt set plus the 68-pt
+# (insightface) terms, restored 2026-09 after the with/without A/B)
 cfg.w_pho = 350
 cfg.w_lmks = 7000
 cfg.w_lmks_68 = 1000

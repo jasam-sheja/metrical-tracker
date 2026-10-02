@@ -28,6 +28,7 @@ import torch.nn.functional as F
 from pytorch3d.transforms import rotation_6d_to_matrix
 
 
+# note: unused function. kept for reference, but not used in the tracker code. 
 def stereographic_unproject_old(a):
     s2 = torch.pow(a, 2).sum(1)  # batch
     unproj = 2 * a / (s2 + 1).view(-1, 1).repeat(1, 5)  # batch*5
@@ -37,6 +38,7 @@ def stereographic_unproject_old(a):
     return out
 
 
+# note: unused function. kept for reference, but not used in the tracker code. 
 # in a batch*5, axis int
 def stereographic_unproject(a, axis=None):
     """
@@ -55,6 +57,7 @@ def stereographic_unproject(a, axis=None):
     return ans
 
 
+# note: unused function. kept for reference, but not used in the tracker code. 
 def rot_mat_to_euler(rot_mats):
     # Calculates rotation matrix to euler angles
     # Careful for extreme cases of eular angles like [0.0, pi, 0.0]
@@ -64,6 +67,7 @@ def rot_mat_to_euler(rot_mats):
     return torch.atan2(-rot_mats[:, 2, 0], sy)
 
 
+# note: unused function. kept for reference, but not used in the tracker code. 
 def find_dynamic_lmk_idx_and_bcoords(vertices, pose, dynamic_lmk_faces_idx,
                                      dynamic_lmk_b_coords,
                                      neck_kin_chain, dtype=torch.float32):
@@ -129,6 +133,7 @@ def find_dynamic_lmk_idx_and_bcoords(vertices, pose, dynamic_lmk_faces_idx,
     return dyn_lmk_faces_idx, dyn_lmk_b_coords
 
 
+# note: unused function. kept for reference, but not used in the tracker code. 
 def vertices2landmarks(vertices, faces, lmk_faces_idx, lmk_bary_coords):
     ''' Calculates landmarks by barycentric interpolation
 
@@ -359,8 +364,8 @@ def batch_rigid_transform(rot_mats, joints, parents, dtype=torch.float32):
         Tensor of rotation matrices
     joints : torch.tensor BxNx3
         Locations of joints
-    parents : torch.tensor BxN
-        The kinematic tree of each object
+    parents : list of ints (J,)
+        The kinematic tree of the object (static model structure)
     dtype : torch.dtype, optional:
         The data type of the created tensors, the default is torch.float32
 
@@ -383,7 +388,11 @@ def batch_rigid_transform(rot_mats, joints, parents, dtype=torch.float32):
         rel_joints.reshape(-1, 3, 1)).reshape(-1, joints.shape[1], 4, 4)
 
     transform_chain = [transforms_mat[:, 0]]
-    for i in range(1, parents.shape[0]):
+    # `parents` is a list of ints (the kinematic tree, static per model):
+    # indexing transform_chain with Python ints keeps this loop a single
+    # straight-line graph under torch.compile (a tensor index would force a
+    # .item() graph break every iteration).
+    for i in range(1, len(parents)):
         # Subtract the joint location at the rest pose
         # No need for rotation, since it's identity when at rest
         curr_res = torch.matmul(transform_chain[parents[i]],

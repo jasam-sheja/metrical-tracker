@@ -21,7 +21,6 @@ import numpy as np
 import torch
 import torch.nn as nn
 import trimesh
-from trimesh import Trimesh
 
 
 def to_tensor(array, dtype=torch.float32):
@@ -61,10 +60,27 @@ class Masking(nn.Module):
         self.register_buffer('faces', to_tensor(to_np(flame_model.f, dtype=np.int64), dtype=torch.long))
         self.register_buffer('vertices', to_tensor(to_np(flame_model.v_template), dtype=self.dtype))
 
+        # Precompute static vertex masks once (they were re-allocated on every call before)
+        self.register_buffer('mask_face', self._vertex_mask(self.masks.face))
+        self.register_buffer('mask_rendering', self._vertex_mask(np.unique(np.concatenate(
+            (self.masks.face, self.masks.left_eyeball, self.masks.right_eyeball)))))
+        depth_mask = self._vertex_mask(None)
+        depth_mask[:, self.masks.boundary, :] = 0.0
+        depth_mask[:, self.masks.left_ear, :] = 0.0
+        depth_mask[:, self.masks.right_ear, :] = 0.0
+        self.register_buffer('mask_depth', depth_mask)
+        self.register_buffer('mask_eyes_rendering', self._vertex_mask(self.get_mask_eyes()))
+        self.register_buffer('mask_eyes_region_rendering', self._vertex_mask(self.get_mask_eyes_region()))
+
+    def _vertex_mask(self, mask_ids):
+        """Build a (1, V, 3) one-hot vertex mask. mask_ids=None gives an all-ones mask."""
+        mask = torch.zeros_like(self.vertices)[None] if mask_ids is not None else torch.ones_like(self.vertices)[None]
+        if mask_ids is not None:
+            mask[:, mask_ids, :] = 1.0
+        return mask
+
     def to_render_mask(self, mask):
-        face_mask = torch.zeros_like(self.vertices)[None]
-        face_mask[:, mask, :] = 1.0
-        return face_mask
+        return self._vertex_mask(mask)
 
     def get_faces(self):
         return self.faces
@@ -79,23 +95,10 @@ class Masking(nn.Module):
         return self.masks.lips
 
     def get_mask_rendering(self):
-        face_mask = torch.zeros_like(self.vertices)[None]
-        face_mask[:, self.masks.face, :] = 1.0
-        face_mask[:, self.masks.left_eyeball, :] = 1.0
-        face_mask[:, self.masks.right_eyeball, :] = 1.0
-
-        # face_mask = torch.ones_like(self.vertices)[None]
-        # face_mask[:, self.masks.boundary, :] = 0.0
-        # face_mask[:, self.masks.left_ear, :] = 0.0
-        # face_mask[:, self.masks.right_ear, :] = 0.0
-        return face_mask
+        return self.mask_rendering
 
     def get_mask_depth(self):
-        face_mask = torch.ones_like(self.vertices)[None]
-        face_mask[:, self.masks.boundary, :] = 0.0
-        face_mask[:, self.masks.left_ear, :] = 0.0
-        face_mask[:, self.masks.right_ear, :] = 0.0
-        return face_mask
+        return self.mask_depth
 
     def get_mask_eyes(self):
         left = self.masks.left_eyeball
@@ -104,10 +107,7 @@ class Masking(nn.Module):
         return np.unique(np.concatenate((left, right)))
 
     def get_mask_eyes_rendering(self):
-        eyes_mask = torch.zeros_like(self.vertices)[None]
-        eyes_mask[:, self.get_mask_eyes(), :] = 1.0
-
-        return eyes_mask
+        return self.mask_eyes_rendering
 
     def get_mask_eyes_region(self):
         left = self.masks.left_eye_region
@@ -117,14 +117,7 @@ class Masking(nn.Module):
         return mask
 
     def get_mask_eyes_region_rendering(self):
-        left = self.masks.left_eye_region
-        right = self.masks.right_eye_region
-
-        mask = np.unique(np.concatenate((left, right)))
-        eyes_mask = torch.zeros_like(self.vertices)[None]
-        eyes_mask[:, mask, :] = 1.0
-
-        return eyes_mask
+        return self.mask_eyes_region_rendering
 
     def get_mask_ears(self):
         left = self.masks.left_ear
@@ -144,10 +137,6 @@ class Masking(nn.Module):
         m = self.get_mask_eyes()
         return self.get_triangle_mask(m)
 
-    def get_triangle_whole_mask(self):
-        m = self.get_whole_mask()
-        return self.get_triangle_mask(m)
-
     def get_triangle_mask(self, m):
         f = self.faces.cpu().numpy()
         selected = []
@@ -161,48 +150,3 @@ class Masking(nn.Module):
                 selected.append(i)
 
         return np.unique(selected)
-
-    def get_binary_triangle_mask(self):
-        mask = self.get_whole_mask()
-        faces = self.faces.cpu().numpy()
-        reduced_faces = []
-        for f in faces:
-            valid = 0
-            for v in f:
-                if v in mask:
-                    valid += 1
-            reduced_faces.append(True if valid == 3 else False)
-
-        return reduced_faces
-
-    def get_masked_faces(self):
-        if self.masked_faces is None:
-            faces = self.faces.cpu().numpy()
-            vertices = self.vertices.cpu().numpy()
-            m = Trimesh(vertices=vertices, faces=faces, process=False)
-            m.update_faces(self.get_binary_triangle_mask())
-            self.masked_faces = torch.from_numpy(np.array(m.faces)).cuda().long()[None]
-
-        return self.masked_faces
-
-    def get_masked_mesh(self, vertices, triangle_mask):
-        if len(vertices.shape) == 2:
-            vertices = vertices[None]
-        B, N, V = vertices.shape
-        faces = self.faces.cpu().numpy()
-        masked_vertices = torch.empty(0, 0, 3).cuda()
-        masked_faces = torch.empty(0, 0, 3).cuda()
-        for i in range(B):
-            m = Trimesh(vertices=vertices[i].detach().cpu().numpy(), faces=faces, process=False)
-            m.update_faces(triangle_mask)
-            m.process()
-            f = torch.from_numpy(np.array(m.faces)).cuda()[None]
-            v = torch.from_numpy(np.array(m.vertices)).cuda()[None].float()
-            if masked_vertices.shape[1] != v.shape[1]:
-                masked_vertices = torch.empty(0, v.shape[1], 3).cuda()
-            if masked_faces.shape[1] != f.shape[1]:
-                masked_faces = torch.empty(0, f.shape[1], 3).cuda()
-            masked_vertices = torch.cat([masked_vertices, v])
-            masked_faces = torch.cat([masked_faces, f])
-
-        return masked_vertices, masked_faces
