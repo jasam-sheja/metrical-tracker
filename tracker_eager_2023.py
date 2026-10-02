@@ -40,7 +40,13 @@ Design
 * A config-free :class:`VideoDataset` is defined in this file (a verbatim
   port of ``datasets.image_dataset.VideoDataset`` with the config replaced
   by explicit variables). ``run`` takes exactly one as input; the tracker
-  never constructs a dataset itself.
+  never constructs a dataset itself. Failures raise typed exceptions
+  (``FileNotFoundError`` / ``ValueError`` / ``VideoDecodeError``) — the
+  library never calls ``exit()``.
+* ``Tracker.__init__`` validates its config and checks that every asset
+  file (FLAME geometry, landmark embedding, texture space, head template
+  mesh) exists, before any GPU allocation — a mis-deployed data directory
+  fails fast with the missing path, not deep inside FLAME/pickle.
 
 Why this exists
 ---------------
@@ -170,6 +176,7 @@ original.
 """
 
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -202,23 +209,26 @@ from masking import Masking
 
 MESH_FILE = 'data/head_template_mesh.obj'
 
-I = torch.eye(3, device='cuda')[None].detach()
-I6D = matrix_to_rotation_6d(I)
-mediapipe_idx = np.load('flame/mediapipe/mediapipe_landmark_embedding.npz', allow_pickle=True, encoding='latin1')['landmark_indices'].astype(int)
+# No module-level CUDA tensors in this file: anything device-bound is
+# created on the active device at call time (the tracker's device or the
+# input tensors' device), so the module imports and runs on whichever
+# device the caller chooses (cpu / cuda:N).
+# Plain numeric array in the npz — no pickle needed (verified); a missing
+# file fails at import with a FileNotFoundError naming this exact path.
+mediapipe_idx = np.load('flame/mediapipe/mediapipe_landmark_embedding.npz', allow_pickle=False, encoding='latin1')['landmark_indices'].astype(int)
 left_iris_mp = [468, 469, 470, 471, 472]
 right_iris_mp = [473, 474, 475, 476, 477]
 
 # MediaPipe 105-pt set: nose region weight x8 (the original util constants,
-# ported verbatim). Only nose_mask_mp is consumed (the 68-pt masks and
-# face_mask_mp belong to the legacy naive-forward path, which the tracker
-# does not use).
-nose_mask_mp = torch.ones([1, 105, 2], device="cuda").float()
-nose_mask_mp[:, get_idx(NOSE_LANDMARK_IDS), :] *= 8.0
+# ported verbatim). Built per-device in LandmarksLoss.__init__ (the 68-pt
+# masks and face_mask_mp belong to the legacy naive-forward path, which the
+# tracker does not use).
 
 
 def seed(rank=42):
     torch.manual_seed(rank)
-    torch.cuda.manual_seed(rank)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed(rank)
     cudnn.deterministic = True
     cudnn.benchmark = False
     np.random.seed(rank)
@@ -296,6 +306,11 @@ def pixel_loss(opt_img, target_img, mask=None):
     else:
         loss = loss * mask
         n_pixels = torch.sum((mask[:, :1] > 0).float(), dim=[2, 3], keepdim=True)
+        # Empty-mask guard: a batch element with no valid mask pixels
+        # contributes 0 — the plain division would be 0/0 -> NaN and poison
+        # the optimizer for the rest of the video. Numerically identical
+        # (and sync-free) when the mask is non-empty.
+        return torch.sum(loss) / torch.clamp_min(n_pixels, 1.0) * (n_pixels > 0).float()
     loss = torch.sum(loss) / n_pixels
     return loss
 
@@ -325,8 +340,8 @@ def get_aspect_ratio(images):
     h, w = images.shape[2:4]
     ratio = w / h
     if ratio > 1.0:
-        return torch.tensor([1.0 / ratio, 1.0], device="cuda").float()[None]
-    return torch.tensor([1.0, ratio], device="cuda").float()[None]
+        return torch.tensor([1.0 / ratio, 1.0], device=images.device).float()[None]
+    return torch.tensor([1.0, ratio], device=images.device).float()[None]
 
 
 def sh_lighting(normal_images, sh_coeff, constant_factor):
@@ -444,6 +459,7 @@ class LandmarksLoss(nn.Module):
         lmk_mask,
         mask_left_iris,
         mask_right_iris,
+        device='cuda',
     ):
         super(LandmarksLoss, self).__init__()
         image_size = tuple(image_size)
@@ -463,27 +479,31 @@ class LandmarksLoss(nn.Module):
         self.mask_left_iris = mask_left_iris
         self.mask_right_iris = mask_right_iris
 
-        # precompute
+        # precompute (all constants on the active device, see ``device``)
         self._size = torch.tensor(
-            [1 / image_size[1], 1 / image_size[0]], device="cuda"
+            [1 / image_size[1], 1 / image_size[0]], device=device
         ).float()[None, None, ...]
         self._target_lmks68 = image_lmks68 * self._size
         self._target_lmksMP = image_lmksMP * self._size
-        self._oval_ids = torch.arange(17, device="cuda")
+        self._oval_ids = torch.arange(17, device=device)
         self._upper_eyelid_lmk_ids = torch.tensor(
-            [47, 46, 45, 29, 30, 31], device="cuda"
+            [47, 46, 45, 29, 30, 31], device=device
         )
         self._lower_eyelid_lmk_ids = torch.tensor(
-            [39, 40, 41, 25, 24, 23], device="cuda"
+            [39, 40, 41, 25, 24, 23], device=device
         )
         self._target_diff_eyeMP = (
             self._target_lmksMP[:, self._upper_eyelid_lmk_ids, :]
             - self._target_lmksMP[:, self._lower_eyelid_lmk_ids, :]
         )
-        self._mouth_ids = torch.tensor(get_idx(LIPS_LANDMARK_IDS), device="cuda")
+        self._mouth_ids = torch.tensor(get_idx(LIPS_LANDMARK_IDS), device=device)
         self._iris_flame_idx = torch.tensor(
-            [self.left_iris_flame, self.right_iris_flame], device="cuda"
+            [self.left_iris_flame, self.right_iris_flame], device=device
         )
+        # MediaPipe 105-pt set: nose region weight x8 (the original util
+        # constants, ported verbatim), on the active device.
+        self._nose_mask_mp = torch.ones([1, 105, 2], device=device).float()
+        self._nose_mask_mp[:, get_idx(NOSE_LANDMARK_IDS), :] *= 8.0
         self._left_iris = left_iris * self._size
         self._right_iris = right_iris * self._size
 
@@ -525,7 +545,7 @@ class LandmarksLoss(nn.Module):
         # Mediapipe landmarks
         diffMP = torch.pow(proj_lmksMP - self._target_lmksMP, 2)
         diffMP = diffMP * self.lmk_dense_mask
-        losses["loss/lmk_MP"] = diffMP.mul(nose_mask_mp).mean() * self.w_lmks
+        losses["loss/lmk_MP"] = diffMP.mul(self._nose_mask_mp).mean() * self.w_lmks
         losses["loss/lmk_mouth"] = (
             diffMP[:, self._mouth_ids, :].mean() * self.w_lmks_mouth
         )
@@ -552,14 +572,14 @@ class LandmarksLoss(nn.Module):
 
 
 class RegularizationLoss(nn.Module):
-    def __init__(self, w_exp, w_jaw, w_shape, w_tex, mica_shape):
+    def __init__(self, w_exp, w_jaw, w_shape, w_tex, mica_shape, device='cuda'):
         super().__init__()
         self.w_exp = w_exp
         self.w_jaw = w_jaw
         self.w_shape = w_shape
         self.w_tex = w_tex
         self.mica_shape = mica_shape
-        self.I = torch.eye(3, device='cuda')[None].detach()
+        self.I = torch.eye(3, device=device)[None].detach()
         self.I6D = matrix_to_rotation_6d(self.I)
 
     def forward(self, shape, exp, tex, eyes, jaw, eyelids, pp):
@@ -839,6 +859,15 @@ class Renderer(nn.Module):
 # datasets/image_dataset.py's class — see the module docstring)
 # ---------------------------------------------------------------------------
 
+class VideoDecodeError(RuntimeError):
+    """A video frame could not be decoded (corrupt or truncated video).
+
+    Raised by :class:`VideoDataset` so a batch worker can record the
+    failed video and continue with the next one instead of losing the
+    whole process (the legacy behavior was ``exit(1)``).
+    """
+
+
 class VideoDataset(Dataset):
     """Frames of a video that is already cropped and resized to
     ``image_size``.
@@ -848,10 +877,33 @@ class VideoDataset(Dataset):
     on-disk input and are decoded on demand (never cached). No
     crop/resize is applied anywhere — the input to ``__getitem__`` is
     exactly the decoded frame.
+
+    Failures never call ``exit()`` — they raise so a batch worker can
+    record the bad video and move on: ``FileNotFoundError`` if the video
+    cannot be opened, ``ValueError`` if its dimensions differ from
+    ``image_size``, the landmark/identity tensors have the wrong shape or
+    do not cover the selected frames, or ``begin_frames``/``end_frames``
+    leave no frames, ``VideoDecodeError`` if a frame cannot be decoded.
     """
 
     def __init__(self, video_path, identity, lmks68, lmks_dense,
                  image_size, begin_frames=0, end_frames=0):
+        # Input validation up front: malformed tensors would otherwise
+        # surface later as opaque indexing/CUDA errors mid-run.
+        if identity.ndim != 1:
+            raise ValueError(
+                f'identity must be a 1-D tensor, got shape {tuple(identity.shape)}')
+        if lmks68.ndim != 3 or tuple(lmks68.shape[1:]) != (68, 2):
+            raise ValueError(
+                f'lmks68 must have shape (T, 68, 2), got {tuple(lmks68.shape)}')
+        if lmks_dense.ndim != 3 or tuple(lmks_dense.shape[1:]) != (478, 2):
+            raise ValueError(
+                f'lmks_dense must have shape (T, 478, 2), got {tuple(lmks_dense.shape)}')
+        if begin_frames < 0 or end_frames < 0:
+            raise ValueError(
+                f'begin_frames/end_frames must be >= 0, got '
+                f'{begin_frames}/{end_frames}')
+
         self.video_path = Path(video_path)
         self.identity = identity            # (300,) float tensor
         self.lmks = lmks68                  # (T, 68, 2) float tensor
@@ -862,7 +914,7 @@ class VideoDataset(Dataset):
         self._cap = cv2.VideoCapture(str(self.video_path))
         if not self._cap.isOpened():
             logger.error(f'[VideoDataset] Cannot open video: {self.video_path}')
-            exit(1)
+            raise FileNotFoundError(f'Cannot open video: {self.video_path}')
         w = int(self._cap.get(cv2.CAP_PROP_FRAME_WIDTH))
         h = int(self._cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self.num_frames = int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT))
@@ -870,7 +922,9 @@ class VideoDataset(Dataset):
         if (w, h) != (iw, ih):
             logger.error(f'[VideoDataset] Video is {w}x{h} but image_size is '
                          f'[{ih}, {iw}]; provide a pre-cropped/pre-resized video.')
-            exit(1)
+            raise ValueError(
+                f'video {self.video_path} is {w}x{h} but image_size is '
+                f'[{ih}, {iw}]; provide a pre-cropped/pre-resized video')
         self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
         self._last = -1
 
@@ -879,6 +933,20 @@ class VideoDataset(Dataset):
             self.indices = list(range(begin_frames, self.num_frames))
         else:
             self.indices = list(range(begin_frames, self.num_frames - end_frames))
+        if len(self.indices) == 0:
+            raise ValueError(
+                f'video {self.video_path} ({self.num_frames} frames): '
+                f'begin_frames={begin_frames} end_frames={end_frames} leave no '
+                f'frames to track')
+        # __getitem__ indexes the landmark tensors directly by decoded frame
+        # id, so they must cover every selected frame — check up front with
+        # an actionable message instead of an opaque index error mid-run.
+        max_frame = self.indices[-1]
+        if lmks68.shape[0] <= max_frame or lmks_dense.shape[0] <= max_frame:
+            raise ValueError(
+                f'video {self.video_path} needs landmarks up to frame '
+                f'{max_frame}, but lmks68 has {lmks68.shape[0]} rows and '
+                f'lmks_dense has {lmks_dense.shape[0]} rows')
         logger.info(f'[VideoDataset] Initialized with {len(self.indices)} frames...')
 
     def close(self):
@@ -898,7 +966,8 @@ class VideoDataset(Dataset):
             ret, image = self._cap.read()
         if not ret:
             logger.error(f'[VideoDataset] Failed to read frame {orig} from {self.video_path}')
-            exit(1)
+            raise VideoDecodeError(
+                f'Failed to read frame {orig} from {self.video_path}')
         self._last = orig
         return cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
@@ -952,7 +1021,8 @@ class CameraOptimization(nn.Module):
         optimizer = torch.optim.Adam(params, fused=True)
         scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=300, gamma=0.1)
 
-        for _ in range(steps):
+        frame = tkr.frame
+        for it in range(steps):
             tkr.cameras = PerspectiveCameras(
                 device=tkr.device,
                 principal_point=self.principal_point,
@@ -974,6 +1044,12 @@ class CameraOptimization(nn.Module):
                 all_loss = all_loss + losses[key]
             losses['all_loss'] = all_loss
 
+            # Failure detection: fail fast with context instead of stepping
+            # a non-finite loss (which would poison the optimizer).
+            if not torch.isfinite(all_loss):
+                raise FloatingPointError(
+                    f'non-finite all_loss {all_loss.item():.6g} in camera fit '
+                    f'(keyframe {frame}, iter {it})')
             optimizer.zero_grad()
             all_loss.backward()
             optimizer.step()
@@ -1091,11 +1167,12 @@ class FrameOptimization(nn.Module):
                 lmk_dense_mask=lmk_dense_mask,
                 lmk_mask=lmk_mask,
                 mask_left_iris=mask_left_iris,
-                mask_right_iris=mask_right_iris
+                mask_right_iris=mask_right_iris,
+                device=tkr.device
             )
             regularization_loss = RegularizationLoss(
                 tkr.w_exp, tkr.w_jaw, tkr.w_shape, tkr.w_tex,
-                mica_shape=tkr.mica_shape)
+                mica_shape=tkr.mica_shape, device=tkr.device)
 
             # Build the camera once per level instead of per iter. p3d
             # stores T / focal_length / principal_point as storage-sharing
@@ -1156,6 +1233,13 @@ class FrameOptimization(nn.Module):
                     losses['loss/pho'] = pixel_loss(ops['images'], sampled_image, tkr.parse_mask(ops)) * tkr.w_pho
 
                 all_loss = tkr.reduce_loss(losses)
+                # Failure detection: a non-finite loss would poison the
+                # optimizer (and the rest of the video) if stepped. Fail
+                # fast with the frame/level/iter context instead.
+                if not torch.isfinite(all_loss):
+                    raise FloatingPointError(
+                        f'non-finite all_loss {all_loss.item():.6g} at frame '
+                        f'{tkr.frame}, level {k}, iter {p}')
                 optimizer.zero_grad()
                 all_loss.backward()
                 optimizer.step()
@@ -1165,6 +1249,10 @@ class FrameOptimization(nn.Module):
             # Level end: export the final iter's post-step state via the
             # self.update at the end of every level (the original semantics).
             tkr.update(optimizer.param_groups)
+
+        # The last level's final-iter all_loss (the pre-step value the
+        # optimizer last saw) — the frame's loss for run() metrics.
+        return all_loss.item()
 
 
 # ---------------------------------------------------------------------------
@@ -1197,7 +1285,8 @@ class Tracker(object):
                  w_lmks_mouth=15000, w_lmks_iris=1000, w_lmks_oval=2000,
                  w_exp=0.02, w_shape=0.3, w_tex=0.04, w_jaw=0.05,
                  rotation_lr=0.2, translation_lr=0.003,
-                 optimize_shape=False, optimize_jaw=False):
+                 optimize_shape=False, optimize_jaw=False,
+                  progress=True):
         self.device = device
         # (h, w)
         self.image_size = (int(image_size[0]), int(image_size[1]))
@@ -1210,6 +1299,34 @@ class Tracker(object):
         self.tex_space_path = tex_space_path
         self.pyr_levels = pyr_levels
         self.raster_update = int(raster_update)
+        if self.raster_update < 1:
+            raise ValueError(
+                f'raster_update must be >= 1 (it is a modulo divisor), '
+                f'got {raster_update!r}')
+        if self.image_size[0] < 1 or self.image_size[1] < 1:
+            raise ValueError(
+                f'image_size must be positive (h, w), got {image_size!r}')
+        if len(pyr_levels) == 0 or any(
+                not (scale > 0 and int(steps) > 0) for scale, steps in pyr_levels):
+            raise ValueError(
+                'pyr_levels must be a non-empty sequence of (scale, iters) '
+                f'pairs with scale > 0 and iters > 0, got {pyr_levels!r}')
+        if (not isinstance(kernel_size, (int, np.integer)) or kernel_size < 1
+                or kernel_size % 2 == 0):
+            raise ValueError(
+                f'kernel_size must be an odd positive integer, got {kernel_size!r}')
+        if sigma != -1 and sigma <= 0:
+            raise ValueError(
+                f'sigma must be positive or -1 (no blur), got {sigma!r}')
+        # Deployment-safe startup check: every asset file must exist before
+        # any GPU allocation or model construction.
+        for label, path in (
+                ('FLAME geometry (flame_geom_path)', self.flame_geom_path),
+                ('FLAME landmark embedding (flame_lmk_path)', self.flame_lmk_path),
+                ('FLAME texture space (tex_space_path)', self.tex_space_path),
+                ('head template mesh (MESH_FILE)', MESH_FILE)):
+            if not os.path.isfile(path):
+                raise FileNotFoundError(f'{label} not found: {path!r}')
         self.kernel_size = kernel_size
         self.sigma = None if sigma == -1 else sigma
         self.keyframes = tuple(keyframes)
@@ -1228,6 +1345,8 @@ class Tracker(object):
         self.translation_lr = translation_lr
         self.optimize_shape = optimize_shape
         self.optimize_jaw = optimize_jaw
+        # Optional per-frame tqdm bar in run() (disable for headless jobs).
+        self.progress = bool(progress)
 
         # NOTE: cameras use the p3d 0.7.8 default in_ndc=True — fl/pp are in
         # NDC units (fl initialized to 5000/image_size, pp=(0,0)), matching
@@ -1301,24 +1420,92 @@ class Tracker(object):
         "Returned payload"). Nothing is written to disk. The video decoder
         is closed when the run finishes (or fails). Per-video state
         (frame counter, global step, parameters) is reset at the start, so
-        the same Tracker can be reused for the next video.
+        the same Tracker can be reused for the next video. An empty
+        ``keyframes``, keyframes outside the dataset's frame range, or an
+        identity whose length does not match ``num_shape_params`` raise
+        ``ValueError``.
+
+        Structured per-video metrics are stored in
+        ``self.last_run_metrics`` — keys ``video``, ``num_frames``,
+        ``frames``, ``elapsed_s``, ``final_loss``, ``avg_loss``,
+        ``global_step``, ``gpu_peak_mb`` (None on CPU), ``failed_frame``
+        and ``reason`` (the last two None on success) — and logged as one
+        summary line. The per-frame tqdm bar runs when the Tracker was
+        created with ``progress=True`` (the default).
         """
         if not isinstance(video, VideoDataset):
             raise TypeError(
                 f'run() expects a tracker_eager_2023.VideoDataset, got {type(video).__name__}'
             )
+        # Config/input validation (the dataset validates its own tensors):
+        # keyframes must be valid frame ids of THIS dataset, and the
+        # identity length must match this Tracker's num_shape_params.
+        if any(not isinstance(j, (int, np.integer)) or not (0 <= j < len(video))
+               for j in self.keyframes):
+            raise ValueError(
+                f'keyframes {self.keyframes} contain entries outside the '
+                f'dataset frame range 0..{len(video) - 1}')
+        if video.identity.shape[0] != self.num_shape_params:
+            raise ValueError(
+                f'identity has {video.identity.shape[0]} shape parameters but '
+                f'this Tracker was configured with '
+                f'num_shape_params={self.num_shape_params}')
         self.frame = 0
         self.global_step = 0
         preds = {}
+        frame_losses = []
+        is_cuda = torch.device(self.device).type == 'cuda'
+        if is_cuda:
+            torch.cuda.reset_peak_memory_stats(self.device)
+        t0 = time.monotonic()
         try:
             self._initialize_tracking(video)
             # The video phase re-fits every frame from 0 and records exactly
             # those fits (frame ids 0..N-1). The init-phase fits are used
             # only to seed the parameters, so they are not recorded.
             self.frame = 0
-            self._optimize_video(video, preds)
+            self._optimize_video(video, preds, frame_losses)
+        except Exception as e:
+            # Record the failure in last_run_metrics (same key set as the
+            # success metrics; loss fields are None), then re-raise (this
+            # module never swallows errors).
+            self.last_run_metrics = {
+                'video': str(video.video_path),
+                'num_frames': len(video),
+                'frames': len(preds),
+                'elapsed_s': round(time.monotonic() - t0, 3),
+                'final_loss': None,
+                'avg_loss': None,
+                'global_step': self.global_step,
+                'gpu_peak_mb': (
+                    torch.cuda.max_memory_allocated(self.device) / 2 ** 20
+                    if is_cuda else None),
+                'failed_frame': self.frame,
+                'reason': f'{type(e).__name__}: {e}',
+            }
+            raise
         finally:
             video.close()
+        self.last_run_metrics = {
+            'video': str(video.video_path),
+            'num_frames': len(video),
+            'frames': len(preds),
+            'elapsed_s': round(time.monotonic() - t0, 3),
+            'final_loss': frame_losses[-1],
+            'avg_loss': float(sum(frame_losses) / len(frame_losses)),
+            'global_step': self.global_step,
+            'gpu_peak_mb': (
+                torch.cuda.max_memory_allocated(self.device) / 2 ** 20
+                if is_cuda else None),
+            'failed_frame': None,
+            'reason': None,
+        }
+        logger.info(
+            f'[run] {self.last_run_metrics["video"]}: {len(preds)} frames '
+            f'in {self.last_run_metrics["elapsed_s"]}s, avg all_loss '
+            f'{self.last_run_metrics["avg_loss"]:.6f}, gpu peak '
+            f'{self.last_run_metrics["gpu_peak_mb"]:.0f} MB'
+        )
         return preds
 
     def close(self):
@@ -1356,14 +1543,18 @@ class Tracker(object):
 
     def create_parameters(self):
         bz = 1
+        I = torch.eye(3, device=self.device)[None].detach()
         R, T = look_at_view_transform(dist=1.0)
         self.R = nn.Parameter(matrix_to_rotation_6d(R).to(self.device))
         self.t = nn.Parameter(T.to(self.device))
         # Note: shape starts equal to mica_shape; reset_parameters()
-        # re-clones it in place per video (same object). It is only
+        # re-copies it in place per video (same object). It is only
         # optimized through cloned parameters in the optimizer groups.
-        self.shape = nn.Parameter(self.mica_shape)
-        self.mica_shape = nn.Parameter(self.mica_shape)
+        # mica_shape stays a plain requires_grad=False tensor for the
+        # Tracker's life (the fixed shape-regularization target, never an
+        # optimization parameter), so shape gets its own storage via
+        # clone().
+        self.shape = nn.Parameter(self.mica_shape.clone())
         self.tex = nn.Parameter(torch.zeros(bz, self.tex_params).float().to(self.device))
         self.exp = nn.Parameter(torch.zeros(bz, self.num_exp_params).float().to(self.device))
         self.sh = nn.Parameter(torch.zeros(bz, 9, 3).float().to(self.device))
@@ -1374,18 +1565,26 @@ class Tracker(object):
         self.eyelids = nn.Parameter(torch.zeros(bz, 2).float().to(self.device))
 
     def reset_parameters(self):
+        # In-place value resets (no .data): the canonical parameter objects
+        # and their storage stay fixed for the Tracker's lifetime — that is
+        # what keeps the extracted modules' __init__ references valid across
+        # videos.
+        I = torch.eye(3, device=self.device)[None].detach()
         R, T = look_at_view_transform(dist=1.0, device=self.device)
-        self.R.data = matrix_to_rotation_6d(R)
-        self.t.data = T
-        self.shape.data = self.mica_shape.clone()
-        self.tex.data.zero_()
-        self.exp.data.zero_()
-        self.sh.data.zero_()
-        self.focal_length.data = torch.tensor([[5000 / self.image_size[0]]]).to(self.device)
-        self.principal_point.data.zero_()
-        self.eyes.data = torch.cat([matrix_to_rotation_6d(I), matrix_to_rotation_6d(I)], dim=1)
-        self.jaw.data = matrix_to_rotation_6d(I)
-        self.eyelids.data.zero_()
+        with torch.no_grad():
+            self.R.copy_(matrix_to_rotation_6d(R))
+            self.t.copy_(T)
+            self.shape.copy_(self.mica_shape)
+            self.tex.zero_()
+            self.exp.zero_()
+            self.sh.zero_()
+            self.focal_length.copy_(
+                torch.tensor([[5000 / self.image_size[0]]]).to(self.device))
+            self.principal_point.zero_()
+            self.eyes.copy_(
+                torch.cat([matrix_to_rotation_6d(I), matrix_to_rotation_6d(I)], dim=1))
+            self.jaw.copy_(matrix_to_rotation_6d(I))
+            self.eyelids.zero_()
 
     def parse_mask(self, ops):
         return ops['mask_images_rendering'].detach()
@@ -1399,7 +1598,7 @@ class Tracker(object):
         with torch.no_grad():
             for param in param_groups:
                 for i, name in enumerate(param['name']):
-                    getattr(self, name).data.copy_(param['params'][i].detach())
+                    getattr(self, name).copy_(param['params'][i])
 
     def clone_params_tracking(self):
         params = [
@@ -1456,14 +1655,15 @@ class Tracker(object):
         """Per-video camera init: set this video's identity, reset the
         canonical parameters in place, run the once-created
         ``CameraOptimization`` on this batch."""
-        self.mica_shape.data.copy_(batch['shape'])  # Save it for regularization
+        with torch.no_grad():
+            self.mica_shape.copy_(batch['shape'])  # Save it for regularization
         self.reset_parameters()  # Reset the parameters to their initial state for this video
         self.camera_optimization(batch, steps)
 
     def optimize_color(self, batch, pyramid, params_func):
         """One pyramid fit — delegates to the ``FrameOptimization`` module
         (created once in ``__init__``; see its docstring)."""
-        self.frame_optimization(batch, pyramid, params_func)
+        return self.frame_optimization(batch, pyramid, params_func)
 
     def optimize_frame(self, batch, preds):
         batch = self.to_cuda(batch)
@@ -1471,14 +1671,16 @@ class Tracker(object):
         h, w = images.shape[2:4]
         pyramid_size = np.array([h, w])
         pyramid = get_gaussian_pyramid([(pyramid_size * size, round_up_to_odd(steps)) for size, steps in self.pyr_levels], images, self.kernel_size, self.sigma)
-        self.optimize_color(batch, pyramid, self.clone_params_tracking)
+        loss = self.optimize_color(batch, pyramid, self.clone_params_tracking)
         preds[str(self.frame).zfill(5)] = self._record_frame()
+        return loss
 
-    def _optimize_video(self, video, preds):
+    def _optimize_video(self, video, preds, frame_losses):
         self.is_initializing = False
-        for i in tqdm(range(self.frame, len(video))):
+        for i in tqdm(range(self.frame, len(video)),
+                      disable=not self.progress):
             batch = self.to_cuda(video[i], unsqueeze=True)
-            self.optimize_frame(batch, preds)
+            frame_losses.append(self.optimize_frame(batch, preds))
             self.frame += 1
 
     def parse_batch(self, batch):
@@ -1505,7 +1707,9 @@ class Tracker(object):
         keyframes = list(self.keyframes)
         if len(keyframes) == 0:
             logger.error('[ERROR] Keyframes are empty!')
-            exit(0)
+            raise ValueError(
+                'keyframes is empty; Tracker(keyframes=...) must list at least '
+                'one video frame index')
         keyframes.insert(0, keyframes[0])
         for i, j in enumerate(keyframes):
             batch = self.to_cuda(video[j], unsqueeze=True)
